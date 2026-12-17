@@ -12,11 +12,15 @@ What it creates (all names carry a "DM-" / "Demo" marker so they are easy to fin
   job type     Hire Order Contracts with exploded materials, Rental Contracts, Job Completion Reports (within contract,
                in excess, dismantled)
   cross hire   Cross Hire Order -> Purchase Order -> receipt -> delivery to a customer site
+  amendments   an approved Hire Order Contract Amendment (modified line, added line with a one-time charge) and a JCR on the added line
+  subcontract  3 approved subcontractors with compliance documents, a rate agreement, work orders in several states, daily progress,
+               an inspection, a material issue, a variation and a settlement with its Purchase Invoice
 
 Dates are relative to today, so the data always looks current. Safe to re-run: every record is looked up first.
 Each section runs on its own: a failure is logged and printed, and the rest continues.
 """
 import traceback
+import zlib
 
 import frappe
 from frappe.utils import add_days, cint, flt, nowdate
@@ -147,6 +151,13 @@ SITES = [
 ]
 
 SUPPLIERS = ["Demo Gulf Scaffold Hire FZE", "Demo Emirates Formwork Supplies LLC"]
+
+# subcontractor name, provides, category, contact, specialisation
+SUBCONTRACTORS = [
+	("Demo Gulf Formwork Erectors LLC", "Labour", "Formwork erection", "Rashid Khan", "Aluminium and slab formwork erection and striking"),
+	("Demo Al Khaleej Shoring Services LLC", "Equipment", "Shoring equipment", "Anil Varghese", "Heavy duty shoring towers and props"),
+	("Demo Emirates Scaffold Labour Contracting", "Both", "Scaffolding", "Bilal Ahmed", "Cuplock scaffold erection and dismantling"),
+]
 
 
 # --------------------------------------------------------------------------- masters
@@ -297,7 +308,7 @@ def hire_order(company, site, items, start, back, ref, submit=True, basis="Month
 		p = frappe.db.get_value("Rental Item Profile", {"item": PREFIX + code},
 			["monthly_rate", "weekly_rate", "daily_rate", "security_deposit_rate", "replacement_value", "repair_charge", "lost_charge", "beyond_repair_charge"], as_dict=True)
 		rate = {"Monthly": p.monthly_rate, "Weekly": p.weekly_rate, "Daily": p.daily_rate}[basis]
-		rows.append({"item_code": PREFIX + code, "qty": qty, "rate_basis": basis, "rate": rate, "security_deposit_rate": p.security_deposit_rate,
+		rows.append({"item_code": PREFIX + code, "description": frappe.db.get_value("Item", PREFIX + code, "item_name"), "qty": qty, "rate_basis": basis, "rate": rate, "security_deposit_rate": p.security_deposit_rate,
 			"replacement_value": p.replacement_value, "repair_charge": p.repair_charge, "lost_charge": p.lost_charge,
 			"beyond_repair_charge": p.beyond_repair_charge})
 	return make({"doctype": "Hire Order", "company": company, "customer": customer, "rental_site": site_name, "project": project,
@@ -449,17 +460,18 @@ def hire_flow(company, yards, sites):
 
 
 # --------------------------------------------------------------------------- job type contracts
-def hoc(company, site, lines, ref, start, billing, taxes=None):
+def hoc(company, site, lines, ref, start, billing, discount_pct=0):
 	"""lines: [(job type code, location, jobs, included days, contract rate, excess basis, excess rate)]"""
 	site_name, customer, project = site
 	existing = find("Hire Order Contract", customer_reference=ref)
 	if existing:
 		return frappe.get_doc("Hire Order Contract", existing)
-	items = [{"job_type": PREFIX + jt, "location": loc, "qty": qty, "included_days": days, "nxg_duration": 1,
-		"contract_rate": rate, "excess_rate_basis": basis, "excess_rate": ex} for jt, loc, qty, days, rate, basis, ex in lines]
+	items = [{"job_type": PREFIX + jt, "description": frappe.db.get_value("Item", PREFIX + jt, "item_name"), "location": loc, "qty": qty,
+		"included_days": days, "nxg_duration": 1, "contract_rate": rate, "excess_rate_basis": basis, "excess_rate": ex, "vat_percent": 5}
+		for jt, loc, qty, days, rate, basis, ex in lines]
 	return make({"doctype": "Hire Order Contract", "company": company, "customer": customer, "rental_site": site_name, "project": project,
 		"order_date": add_days(start, -4), "required_from": start, "customer_reference": ref, "items": items,
-		"contract_charge_billing": billing, "remarks": "Demo data"}, submit=True)
+		"contract_charge_billing": billing, "disc_percentage": discount_pct, "remarks": "Demo data"}, submit=True)
 
 
 def rental_contract_from_hoc(doc, start):
@@ -525,7 +537,7 @@ def job_type_flow(company, yards, sites):
 	d2 = hoc(company, sites["S5"], [
 		("JT-SLAB-TBL", "Podium Level 3 slab", 4, 30, 9800, "Weekly", 2400),
 		("JT-CUP-BAY", "Podium facade access", 25, 60, 780, "Weekly", 190)],
-		"DEMO-HOC-ESD-0012", day(-14), "On Erection")
+		"DEMO-HOC-ESD-0012", day(-14), "On Erection", discount_pct=3)
 	rc2 = rental_contract_from_hoc(d2, day(-14))
 	res2 = reserve_hoc(d2, rc2, dubai, day(-14))
 	if not frappe.db.exists("Hire Delivery Order", {"rental_contract": rc2.name, "docstatus": 1}):
@@ -584,6 +596,142 @@ def cross_hire_flow(company, yards, sites):
 	say(f"   own stock {own:.0f}; cross hire {cho.name} ({cross_qty} units from {supplier}) delivered on {rc.name}")
 
 
+# --------------------------------------------------------------------------- HOC amendments
+@section("Hire Order Contract amendment (revised quantity, added line, one-time charge)")
+def amendment_flow(company, yards, sites):
+	from thinknxg_rental.services import hoc_revisions
+	from thinknxg_rental.thinknxg_rental.doctype.hire_order_contract.hire_order_contract import make_jcr
+	from thinknxg_rental.thinknxg_rental.doctype.hire_order_contract_amendment import hire_order_contract_amendment as amd
+
+	d1 = frappe.get_doc("Hire Order Contract", find("Hire Order Contract", customer_reference="DEMO-HOC-AN-0007"))
+	if frappe.db.exists("Hire Order Contract Amendment", {"hire_order_contract": d1.name, "docstatus": 1}):
+		say("   amendment already present")
+		return
+	doc = make({"doctype": "Hire Order Contract Amendment", "hire_order_contract": d1.name, "amendment_date": day(-12),
+		"effective_date": day(-10), "amendment_type": "Multiple Changes", "customer_reference": "DEMO-HOC-AN-0007-AMD1",
+		"amendment_reason": "Customer added a third warehouse and increased the wall formwork scope (amended LPO)",
+		"job_lines": [
+			{"action": "MODIFY", "contract_line": d1.items[0].name, "qty": 55, "included_days": 21, "contract_rate": 1900,
+				"excess_rate_basis": "Daily", "excess_rate": 100},
+			{"action": "ADD", "job_type": PREFIX + "JT-CUP-BAY", "location": "Warehouse 3 - Access scaffold", "qty": 10, "included_days": 30,
+				"contract_rate": 780, "excess_rate_basis": "Weekly", "excess_rate": 190, "additional_charges": 500, "rotations": 1}]})
+	amd.submit_for_approval(doc.name)
+	amd.approve(doc.name)
+	say(f"   {doc.name}: approved, effective {day(-10)}")
+	# a JCR on the added line, erected after the effective date
+	added = [k for k, v in hoc_revisions.resolve(d1, "2099-01-01").items() if v.get("amendment_line")]
+	if added:
+		report = make_jcr(d1.name, args={"contract_item": added[0]})
+		for row in report.job_lines:
+			row.job_qty = 10
+			row.erection_date = day(-6)
+		make(report, submit=True)
+		say("   JCR on the added line (revision 1) with its one-time charge")
+
+
+# --------------------------------------------------------------------------- subcontracting
+SWO_MOD = "thinknxg_rental.thinknxg_rental_subcontracting.doctype.subcontract_work_order.subcontract_work_order."
+SCA_MOD = "thinknxg_rental.thinknxg_rental_subcontracting.doctype.subcontract_agreement.subcontract_agreement."
+
+
+def swo(company, hoc_doc, supplier, rows, kind="Labour", priority="Medium", start=0, end=30, **extra):
+	"""rows: (job line index, qty, rate, work category[, equipment ownership])"""
+	items = []
+	for r in rows:
+		line = hoc_doc.items[r[0]]
+		row = {"hoc_item": line.name, "job_type": line.job_type, "qty": r[1], "rate": r[2], "uom": "Nos", "work_category": r[3],
+			"description": line.get("description") or line.job_type_name}
+		if len(r) > 4:
+			row["equipment_ownership"] = r[4]
+		items.append(row)
+	return make({"doctype": "Subcontract Work Order", "company": company, "hire_order_contract": hoc_doc.name, "supplier": supplier,
+		"subcontract_type": kind, "allocation_type": "Partial", "priority": priority, "contract_date": day(start - 2),
+		"start_date": day(start), "expected_completion_date": day(end), "items": items, **extra})
+
+
+@section("Subcontracting: subcontractors, agreement, work orders, progress, inspection, material, variation, settlement")
+def subcontract_flow(company, yards, sites):
+	from thinknxg_rental.services.subcontracting import approve_subcontractor
+
+	if find("Subcontract Work Order", remarks="Demo data"):
+		say("   subcontracting demo already present")
+		return
+	sgroup = leaf("Supplier Group")
+	names = []
+	for name, provides, category, contact, spec in SUBCONTRACTORS:
+		if not frappe.db.exists("Supplier", name):
+			make({"doctype": "Supplier", "supplier_name": name, "supplier_group": sgroup, "supplier_type": "Company", "default_currency": CURRENCY,
+				"is_subcontractor": 1, "subcontractor_type": provides, "subcontractor_category": category,
+				"approved_work_categories": category, "default_retention_percentage": 10, "business_classification": {"Labour": "Labour Contractor", "Equipment": "Equipment Contractor", "Both": "Installation Contractor"}[provides],
+				"specializations": spec, "subcontractor_contact_person": contact, "service_areas": "Dubai, Sharjah, Abu Dhabi",
+				"operating_locations": "United Arab Emirates", "registered_address_text": "Industrial Area, UAE",
+				"compliance_documents": [
+					{"document_type": "Business Registration", "document_no": "CN-" + str(zlib.crc32(name.encode()) % 900000 + 100000), "issue_date": day(-400),
+						"expiry_date": day(300), "verified": 1},
+					{"document_type": "Insurance Certificate", "document_no": "INS-" + str(zlib.crc32((name + "i").encode()) % 900000 + 100000), "issue_date": day(-120),
+						"expiry_date": day(245), "verified": 1},
+					{"document_type": "Safety Certificate", "document_no": "HSE-" + str(zlib.crc32((name + "s").encode()) % 90000 + 10000), "issue_date": day(-200),
+						"expiry_date": day(165), "verified": 1}]})
+		approve_subcontractor(name, "Approved", "Demo data")
+		names.append(name)
+	a, b, c = names
+
+	d1 = frappe.get_doc("Hire Order Contract", find("Hire Order Contract", customer_reference="DEMO-HOC-AN-0007"))
+	d2 = frappe.get_doc("Hire Order Contract", find("Hire Order Contract", customer_reference="DEMO-HOC-ESD-0012"))
+
+	agr = make({"doctype": "Subcontract Agreement", "supplier": a, "agreement_type": "Unit Rate", "title": "Demo - Formwork erection rate agreement 2026",
+		"company": company, "start_date": day(-90), "end_date": day(275), "currency": CURRENCY, "contract_value": 400000,
+		"retention_percentage": 10, "advance_percentage": 0,
+		"rates": [{"rate_type": "Labour", "item_code": PREFIX + "JT-WALL-AL", "uom": "Nos", "rate": 420, "rate_basis": "Per Unit"},
+			{"rate_type": "Labour", "item_code": PREFIX + "JT-SLAB-TBL", "uom": "Nos", "rate": 2600, "rate_basis": "Per Unit"}],
+		"scope_of_work": "<p>Erection, alignment and striking of formwork as directed by the site engineer.</p>"})
+	frappe.get_attr(SCA_MOD + "submit_for_approval")(agr.name)
+	frappe.get_attr(SCA_MOD + "approve")(agr.name)
+
+	def approve(w):
+		frappe.get_attr(SWO_MOD + "submit_for_approval")(w.name)
+		frappe.get_attr(SWO_MOD + "approve")(w.name)
+		return frappe.get_doc("Subcontract Work Order", w.name)
+
+	# 1. labour on the wall formwork, work in progress with progress, inspection, material, variation and settlement
+	w1 = approve(swo(company, d1, a, [(0, 25, 420, "Labour")], kind="Labour", priority="High", start=-45, end=20, agreement=agr.name,
+		retention_percentage=10, remarks="Demo data", work_description="Wall formwork erection, Warehouse 1 core walls"))
+	frappe.get_attr(SWO_MOD + "start_work")(w1.name)
+	w1.reload()
+	item = w1.items[0].name
+	for when, qty, labour in ((-30, 8, 14), (-18, 9, 16)):
+		make({"doctype": "Subcontract Daily Progress", "subcontract_work_order": w1.name, "report_date": day(when), "labour_deployed": labour,
+			"equipment_deployed": "Hand tools, 2 mobile cranes (customer)", "items": [{"swo_item": item, "qty_done": qty}],
+			"subcontractor_remarks": "Work as planned"}, submit=True)
+	make({"doctype": "Subcontract Work Progress", "subcontract_work_order": w1.name, "progress_date": day(-12), "inspector": "Administrator",
+		"inspection_location": "Warehouse 1 - Core walls", "quality_remarks": "Alignment within tolerance; two panels to be re-set",
+		"items": [{"swo_item": item, "reported_qty": 17, "accepted_qty": 15, "rejected_qty": 2}]}, submit=True)
+	toe = PREFIX + "AC-TOEBOARD"
+	make({"doctype": "Subcontract Material Allocation", "subcontract_work_order": w1.name, "posting_date": day(-40), "source_warehouse": yards[0],
+		"items": [{"item_code": toe, "qty": 40}], "remarks": "Edge protection issued for the erection crew"}, submit=True)
+	make({"doctype": "Subcontract Variation", "subcontract_work_order": w1.name, "variation_type": "Extra Work", "request_date": day(-20),
+		"description": "Additional corner panels required by the structural engineer",
+		"items": [{"job_type": PREFIX + "JT-WALL-AL", "description": "Corner panel set", "uom": "Nos", "qty": 3, "rate": 420}]}, submit=True)
+	say(f"   {w1.name}: in progress with 2 daily reports, 1 inspection, material issue and an approved variation")
+	try:
+		s = make({"doctype": "Subcontract Settlement", "subcontract_work_order": w1.name, "posting_date": day(-5),
+			"items": [{"swo_item": item, "qty": 10}]}, submit=True)
+		say(f"   settlement {s.name} -> Purchase Invoice {s.purchase_invoice}")
+	except Exception as e:
+		say(f"   settlement skipped: {str(e)[:140]}")
+
+	# 2. shoring equipment from subcontractor B: sent to the subcontractor, awaiting acceptance
+	w2 = approve(swo(company, d1, b, [(2, 4, 900, "Equipment", "Subcontractor Supplied")], kind="Equipment", priority="Medium", start=-10, end=50,
+		remarks="Demo data", work_description="Heavy duty shoring towers, transfer slab"))
+	frappe.get_attr(SWO_MOD + "send_to_subcontractor")(w2.name)
+
+	# 3. one draft and one pending approval, on the slab / cuplock contract
+	swo(company, d2, c, [(1, 15, 95, "Labour")], kind="Labour", start=5, end=40, remarks="Demo data", work_description="Facade access scaffold erection")
+	w4 = swo(company, d2, a, [(0, 2, 2600, "Labour")], kind="Labour", start=7, end=35, remarks="Demo data", work_description="Slab table set erection, Level 3")
+	frappe.get_attr(SWO_MOD + "submit_for_approval")(w4.name)
+	say(f"   3 subcontractors, agreement {agr.name}, 4 work orders (in progress, sent, pending approval, draft)")
+
+
 # --------------------------------------------------------------------------- entry points
 def load(company=None):
 	"""Load the whole demo dataset. Returns a short summary."""
@@ -605,9 +753,12 @@ def load(company=None):
 	setup_rate_cards(customers)
 	hire_flow(company, yards, sites)
 	job_type_flow(company, yards, sites)
+	amendment_flow(company, yards, sites)
+	subcontract_flow(company, yards, sites)
 	cross_hire_flow(company, yards, sites)
 	counts = {dt: frappe.db.count(dt) for dt in ("Rental Item Profile", "Rental Site", "Hire Order", "Hire Order Contract", "Rental Contract",
-		"Hire Delivery Order", "Hire Off-Hire Note", "Rental Return Inspection", "Job Completion Report", "Cross Hire Order", "Sales Invoice")}
+		"Hire Delivery Order", "Hire Off-Hire Note", "Rental Return Inspection", "Job Completion Report", "Hire Order Contract Amendment",
+		"Subcontract Work Order", "Cross Hire Order", "Sales Invoice")}
 	say("\nDone. Record counts: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 	return counts
 
@@ -621,17 +772,22 @@ def clear(company=None):
 	if not demo_items:
 		say("No demo items found; nothing to clear")
 		return
-	order = ["Sales Invoice", "Rental Billing Schedule", "Job Completion Report", "Rental Return Inspection", "Hire Off-Hire Note",
-		"Hire Delivery Order", "Rental Material Reservation", "Purchase Receipt", "Purchase Order", "Cross Hire Order", "Rental Contract",
-		"Hire Order Contract", "Hire Order"]
+	order = ["Sales Invoice", "Subcontract Settlement", "Purchase Invoice", "Subcontract Material Return", "Subcontract Material Allocation",
+		"Subcontract Daily Progress", "Subcontract Work Progress", "Subcontract Variation", "Subcontract Work Order", "Subcontract Agreement",
+		"Rental Billing Schedule", "JCR Billing Schedule", "Job Completion Report", "Hire Order Contract Amendment", "Rental Return Inspection",
+		"Hire Off-Hire Note", "Hire Delivery Order", "Rental Material Reservation", "Purchase Receipt", "Purchase Order", "Cross Hire Order",
+		"Rental Contract", "Hire Order Contract", "Hire Order"]
+	suppliers = SUPPLIERS + [x[0] for x in SUBCONTRACTORS]
 	demo_customers = frappe.get_all("Customer", filters={"customer_name": ["in", [c[0] for c in CUSTOMERS]]}, pluck="name")
 	for dt in order:
+		if not frappe.db.exists("DocType", dt):
+			continue
 		meta = frappe.get_meta(dt)
 		flt_ = {}
 		if meta.has_field("customer"):
 			flt_["customer"] = ["in", demo_customers]
-		elif dt in ("Purchase Receipt", "Purchase Order", "Cross Hire Order"):
-			flt_["supplier"] = ["in", SUPPLIERS]
+		elif meta.has_field("supplier"):
+			flt_["supplier"] = ["in", suppliers]
 		else:
 			continue
 		for name in frappe.get_all(dt, filters=flt_, pluck="name", order_by="creation desc"):
@@ -652,7 +808,7 @@ def clear(company=None):
 			say(f"   could not remove Stock Entry {se}: {str(e)[:100]}")
 	for dt, key, vals in (("Rental Rate Card", "title", [f"Demo - {t}" for t in ("Al Noor framework rates 2026", "Emirates Skyline formwork rates 2026")]),
 		("Rental Site", "site_name", [s[2] for s in SITES]), ("Project", "project_name", [s[3] for s in SITES]),
-		("Customer", "customer_name", [c[0] for c in CUSTOMERS]), ("Supplier", "supplier_name", SUPPLIERS)):
+		("Customer", "customer_name", [c[0] for c in CUSTOMERS]), ("Supplier", "supplier_name", suppliers)):
 		for name in frappe.get_all(dt, filters={key: ["in", vals]}, pluck="name"):
 			try:
 				frappe.delete_doc(dt, name, force=True, ignore_permissions=True)
