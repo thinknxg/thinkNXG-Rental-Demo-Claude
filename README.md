@@ -14,6 +14,6 @@ bench --site <site> execute thinknxg_rental.demo.demo_data.clear   # remove it a
 
 See [docs/DEMO_DATA.md](docs/DEMO_DATA.md) for what is created.
 
-Targets `feature/hire-workflow-enhancements-v16` of thinkNXG Rental (adds HOC amendments and Rental Subcontracting demo data).
+Targets thinkNXG Rental `main` (after PR #50 merged).
 
 Note: not yet run against a live site; try it on staging first.

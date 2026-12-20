@@ -8,7 +8,8 @@ What it creates (all names carry a "DM-" / "Demo" marker so they are easy to fin
   masters      company in AED (an existing AED company is reused), 3 yards, item groups, 22 rental items with Rental Item
                Profiles and opening stock, 4 Job Types, 8 customers, 10 projects and rental sites, 2 rate cards, 2 suppliers
   hire         Hire Orders (draft, open, contracted), Rental Contracts, Reservations, Hire Delivery Orders, partial and full
-               Off-Hire Notes, Return Inspections with repairable and damaged material, billing schedules and Sales Invoices
+               Off-Hire Notes that record the inspection (repairable and beyond-repair units) with a Damage Settlement, billing schedules and Sales Invoices,
+               a Hire Order discount and a Hire Order Amendment
   job type     Hire Order Contracts with exploded materials, Rental Contracts, Job Completion Reports (within contract,
                in excess, dismantled)
   cross hire   Cross Hire Order -> Purchase Order -> receipt -> delivery to a customer site
@@ -298,7 +299,7 @@ def setup_rate_cards(customers):
 
 
 # --------------------------------------------------------------------------- hire flow
-def hire_order(company, site, items, start, back, ref, submit=True, basis="Monthly", cycle="Monthly"):
+def hire_order(company, site, items, start, back, ref, submit=True, basis="Monthly", cycle="Monthly", discount_pct=0):
 	"""items: [(code, qty)] priced from the Rental Item Profile."""
 	site_name, customer, project = site
 	if find("Hire Order", customer_reference=ref):
@@ -308,12 +309,13 @@ def hire_order(company, site, items, start, back, ref, submit=True, basis="Month
 		p = frappe.db.get_value("Rental Item Profile", {"item": PREFIX + code},
 			["monthly_rate", "weekly_rate", "daily_rate", "security_deposit_rate", "replacement_value", "repair_charge", "lost_charge", "beyond_repair_charge"], as_dict=True)
 		rate = {"Monthly": p.monthly_rate, "Weekly": p.weekly_rate, "Daily": p.daily_rate}[basis]
-		rows.append({"item_code": PREFIX + code, "description": frappe.db.get_value("Item", PREFIX + code, "item_name"), "qty": qty, "rate_basis": basis, "rate": rate, "security_deposit_rate": p.security_deposit_rate,
+		rows.append({"item_code": PREFIX + code, "description": frappe.db.get_value("Item", PREFIX + code, "item_name"), "vat_percent": 5, "qty": qty, "rate_basis": basis, "rate": rate, "security_deposit_rate": p.security_deposit_rate,
 			"replacement_value": p.replacement_value, "repair_charge": p.repair_charge, "lost_charge": p.lost_charge,
 			"beyond_repair_charge": p.beyond_repair_charge})
 	return make({"doctype": "Hire Order", "company": company, "customer": customer, "rental_site": site_name, "project": project,
 		"order_date": add_days(start, -3), "required_from": start, "expected_return_date": back, "rate_basis": basis,
-		"billing_cycle": cycle, "customer_reference": ref, "items": rows,
+		"billing_cycle": cycle, "customer_reference": ref, "customer_reference_date": add_days(start, -5),
+		"apply_discount_on": "Net Total", "disc_percentage": discount_pct, "items": rows,
 		"remarks": "Demo data"}, submit=submit)
 
 
@@ -347,39 +349,44 @@ def reserve_and_deliver(rc, yard, start, deliver=True, driver="Demo Driver"):
 	return res, hdo
 
 
-def off_hire(rc, when, fraction=None, items=None, reason="Phase completed"):
-	"""Return `fraction` of everything at site, or explicit {item_code: qty}."""
+def off_hire(rc, when, fraction=None, items=None, reason="Phase completed", repairable_pct=0.0, beyond_pct=0.0):
+	"""Return `fraction` of everything at site, or explicit {item_code: qty}. Returned material is inspected on the note itself:
+	rows that need inspection are ticked Inspected, with the repairable / beyond repair share of the returned quantity."""
 	from thinknxg_rental.thinknxg_rental.doctype.hire_off_hire_note.hire_off_hire_note import get_items_at_site
 
+	inspecting = cint(frappe.db.get_single_value("Rental Settings", "inspection_required"))
 	rows = []
 	for r in get_items_at_site(rc.name):
 		if items is not None:
 			qty = items.get(r["item_code"], 0)
 		else:
 			qty = round(flt(r["at_site_qty"]) * fraction)
-		if qty > 0:
-			rows.append({"item_code": r["item_code"], "ownership": r["ownership"], "cross_hire_order": r.get("cross_hire_order"),
-				"returned_qty": min(qty, flt(r["at_site_qty"])), "delivered_from": r.get("delivered_from"),
-				"return_to_warehouse": r.get("return_to_warehouse")})
+		if qty <= 0:
+			continue
+		qty = min(qty, flt(r["at_site_qty"]))
+		row = {"item_code": r["item_code"], "ownership": r["ownership"], "cross_hire_order": r.get("cross_hire_order"),
+			"returned_qty": qty, "delivered_from": r.get("delivered_from"), "return_to_warehouse": r.get("return_to_warehouse")}
+		needs = inspecting and cint(frappe.db.get_value("Rental Item Profile", {"item": r["item_code"]}, "inspection_required"))
+		if needs and r["ownership"] == "Own":
+			row["repairable_qty"] = round(qty * repairable_pct)
+			row["beyond_repair_qty"] = round(qty * beyond_pct)
+			row["inspection_completed"] = 1
+		rows.append(row)
 	return make({"doctype": "Hire Off-Hire Note", "company": rc.company, "rental_contract": rc.name, "off_hire_date": when,
 		"return_date": when, "grace_days": cint(rc.grace_days), "reason": reason, "vehicle_no": "DXB B 20877",
 		"driver_name": "Demo Driver", "items": rows}, submit=True)
 
 
-def inspect(note, repairable_pct=0.05, damaged_pct=0.02, when=None, damage_note="Concrete residue and bent edges"):
-	from thinknxg_rental.thinknxg_rental.doctype.hire_off_hire_note.hire_off_hire_note import make_inspection
+def settle_damage(note):
+	"""Rental Damage Settlement for the lost / repairable / beyond repair units recorded on an off-hire note."""
+	from thinknxg_rental.thinknxg_rental.doctype.hire_off_hire_note.hire_off_hire_note import make_damage_settlement
 
-	insp = make_inspection(note.name)
-	insp.inspection_date = when or note.return_date
-	for r in insp.items:
-		total = flt(r.returned_qty)
-		bad = round(total * damaged_pct)
-		fix = round(total * repairable_pct)
-		r.damaged_qty, r.repairable_qty = bad, fix
-		r.good_qty = total - bad - fix
-		if bad or fix:
-			r.damage_notes = damage_note
-	return make(insp, submit=True)
+	if frappe.db.exists("Rental Damage Settlement", {"hire_off_hire_note": note.name, "docstatus": 1}):
+		return
+	doc = make_damage_settlement(note.name)
+	if doc.get("items"):
+		make(doc, submit=True)
+		say(f"   damage settlement for {note.name}")
 
 
 def bill(rc, upto):
@@ -406,7 +413,7 @@ def hire_flow(company, yards, sites):
 
 	# 2. Active formwork hire, Creek Harbour: delivered 38 days ago, nothing returned, monthly billing
 	ho = hire_order(company, S["S5"], [("FW-AL-6024", 420), ("FW-AL-3024", 220), ("FW-COL-CLP", 90), ("FW-TIE-15", 3500), ("FW-WING-NUT", 3500)],
-		day(-38), day(150), "DEMO-PO-ESD-0377", basis="Monthly")
+		day(-38), day(150), "DEMO-PO-ESD-0377", basis="Monthly", discount_pct=5)
 	rc = contract_from_order(ho, day(-38))
 	reserve_and_deliver(rc, dubai, day(-38))
 	bill(rc, day(-1))
@@ -417,18 +424,20 @@ def hire_flow(company, yards, sites):
 	rc = contract_from_order(ho, day(-24))
 	reserve_and_deliver(rc, abudhabi, day(-24))
 	if not frappe.db.exists("Hire Off-Hire Note", {"rental_contract": rc.name, "docstatus": 1}):
-		off_hire(rc, day(-6), fraction=0.25)
+		off_hire(rc, day(-6), fraction=0.25, repairable_pct=0.02)
 
-	# 4. Completed hire, Al Zahia: delivered 130 days ago, fully returned 35 days ago, inspected with damage, closed and billed
+	# 4. Completed hire, Al Zahia: delivered 130 days ago, fully returned 35 days ago, inspected on the note with repairable and beyond-repair units, damage settled, closed and billed
 	ho = hire_order(company, S["S4"], [("FW-SLAB-TBL", 60), ("SH-PROP-35", 400), ("SH-UHEAD", 400), ("FW-PLY-244", 300)],
 		day(-130), day(-30), "DEMO-PO-DR-0088")
 	rc = contract_from_order(ho, day(-130))
 	reserve_and_deliver(rc, sharjah, day(-130))
 	note = frappe.db.get_value("Hire Off-Hire Note", {"rental_contract": rc.name, "docstatus": 1})
 	if not note:
-		note = off_hire(rc, day(-35), fraction=1, reason="Project phase complete").name
-	if not frappe.db.exists("Rental Return Inspection", {"hire_off_hire_note": note, "docstatus": 1}):
-		inspect(frappe.get_doc("Hire Off-Hire Note", note), repairable_pct=0.06, damaged_pct=0.03, when=day(-33))
+		note = off_hire(rc, day(-35), fraction=1, reason="Project phase complete", repairable_pct=0.06, beyond_pct=0.03).name
+	try:
+		settle_damage(frappe.get_doc("Hire Off-Hire Note", note))
+	except Exception as e:  # the contract can still be closed by hand once the settlement is sorted
+		say(f"   damage settlement skipped: {str(e)[:140]}")
 	bill(rc, day(-30))
 	try:
 		frappe.get_doc("Rental Contract", rc.name).close_contract()
@@ -457,6 +466,30 @@ def hire_flow(company, yards, sites):
 		off_hire(rc, day(-2), fraction=1, reason="Short hire complete")
 	bill(rc, day(-1))
 	say("   hire flow done")
+
+
+# --------------------------------------------------------------------------- Hire Order amendment
+@section("Hire Order amendment (quantity increase on an active hire)")
+def ho_amendment_flow(company, yards, sites):
+	from thinknxg_rental.services import ho_revisions
+	from thinknxg_rental.thinknxg_rental.doctype.hire_order_amendment import hire_order_amendment as workflow
+
+	ho = find("Hire Order", customer_reference="DEMO-PO-ESD-0377")
+	if not ho:
+		say("   source Hire Order not found; skipped")
+		return
+	if frappe.db.exists("Hire Order Amendment", {"hire_order": ho, "docstatus": 1}):
+		say("   amendment already present")
+		return
+	doc = ho_revisions.make_amendment(ho)
+	doc.effective_date = nowdate()
+	doc.amendment_reason = "Customer increased the wall formwork quantity for the next pour (amended LPO)"
+	row = next(d for d in doc.items if d.item_code == PREFIX + "FW-AL-6024")
+	row.qty = flt(row.qty) + 50
+	doc.insert()
+	workflow.submit_for_approval(doc.name)
+	workflow.approve(doc.name)
+	say(f"   {doc.name}: {row.item_code} quantity raised by 50, approved")
 
 
 # --------------------------------------------------------------------------- job type contracts
@@ -752,12 +785,13 @@ def load(company=None):
 	customers, sites = parties
 	setup_rate_cards(customers)
 	hire_flow(company, yards, sites)
+	ho_amendment_flow(company, yards, sites)
 	job_type_flow(company, yards, sites)
 	amendment_flow(company, yards, sites)
 	subcontract_flow(company, yards, sites)
 	cross_hire_flow(company, yards, sites)
 	counts = {dt: frappe.db.count(dt) for dt in ("Rental Item Profile", "Rental Site", "Hire Order", "Hire Order Contract", "Rental Contract",
-		"Hire Delivery Order", "Hire Off-Hire Note", "Rental Return Inspection", "Job Completion Report", "Hire Order Contract Amendment",
+		"Hire Delivery Order", "Hire Off-Hire Note", "Rental Damage Settlement", "Job Completion Report", "Hire Order Amendment", "Hire Order Contract Amendment",
 		"Subcontract Work Order", "Cross Hire Order", "Sales Invoice")}
 	say("\nDone. Record counts: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 	return counts
@@ -774,9 +808,9 @@ def clear(company=None):
 		return
 	order = ["Sales Invoice", "Subcontract Settlement", "Purchase Invoice", "Subcontract Material Return", "Subcontract Material Allocation",
 		"Subcontract Daily Progress", "Subcontract Work Progress", "Subcontract Variation", "Subcontract Work Order", "Subcontract Agreement",
-		"Rental Billing Schedule", "JCR Billing Schedule", "Job Completion Report", "Hire Order Contract Amendment", "Rental Return Inspection",
-		"Hire Off-Hire Note", "Hire Delivery Order", "Rental Material Reservation", "Purchase Receipt", "Purchase Order", "Cross Hire Order",
-		"Rental Contract", "Hire Order Contract", "Hire Order"]
+		"Rental Billing Schedule", "JCR Billing Schedule", "Job Completion Report", "Hire Order Contract Amendment", "Rental Damage Settlement",
+		"Rental Damage Settlement", "Hire Off-Hire Note", "Hire Delivery Order", "Rental Material Reservation", "Purchase Receipt", "Purchase Order", "Cross Hire Order",
+		"Hire Order Amendment", "Rental Contract", "Hire Order Contract", "Hire Order"]
 	suppliers = SUPPLIERS + [x[0] for x in SUBCONTRACTORS]
 	demo_customers = frappe.get_all("Customer", filters={"customer_name": ["in", [c[0] for c in CUSTOMERS]]}, pluck="name")
 	for dt in order:
